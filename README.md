@@ -32,7 +32,7 @@
 
 <!-- ======================= DASHBOARD (LIVE) ======================= -->
 <p align="center">
-  <img src="https://raw.githubusercontent.com/superrrkyy/superrrkyy/output/dashboard.svg" width="100%" alt="AXRYZURE Live Dashboard" />
+  <img src="https://raw.githubusercontent.com/superrrkyy/superrrkyy/output/dashboard.svg?v=jakarta-wib-v2" width="100%" alt="Dashboard AXRYZURE — waktu Jakarta (WIB)" />
   <br>
   <sub>🟢 <i>Dashboard live: jam WIB diperbarui otomatis; statistik diperbarui berkala (bahasa berbobot ukuran kode repo non-fork)</i></sub>
 </p>
