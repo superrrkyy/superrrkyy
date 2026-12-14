@@ -3,9 +3,9 @@ name: CI Profile README
 on:
   push:
     branches: [main]
-    paths: ['README.md', 'assets/**', 'scripts/**']
+    paths: ['README.md', 'assets/**', 'scripts/**', 'tests/**', '.github/workflows/profile-ci.yml']
   pull_request:
-    paths: ['README.md', 'assets/**', 'scripts/**']
+    paths: ['README.md', 'assets/**', 'scripts/**', 'tests/**', '.github/workflows/profile-ci.yml']
   workflow_dispatch:
 
 permissions:
@@ -20,4 +20,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 scripts/check_profile_readme.py
+      - name: Jalankan unit test
+        run: python3 -m unittest discover -s tests -v
+      - name: Periksa README dan tautan eksternal
+        env:
+          CHECK_EXTERNAL_LINKS: '1'
+        run: python3 scripts/check_profile_readme.py

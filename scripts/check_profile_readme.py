@@ -1,111 +1,204 @@
 #!/usr/bin/env python3
-"""
-check_profile_readme.py — penjaga kualitas Profile README (repo `superrrkyy`).
+"""Quality checks for the Profile README and its local references.
 
-Dijalankan otomatis oleh GitHub Actions pada setiap push/PR.
-Memeriksa:
-  1. Semua bagian wajib masih ada (judul, tentang, tech stack, proyek, kontak).
-  2. Aset lokal yang dirujuk (./assets/...) benar-benar ada di repo.
-  3. Sintaks markdown/HTML dasar sehat: kurung link seimbang, <p> tertutup,
-     tidak ada penanda TODO/FIXME yang tertinggal.
-  4. Info penting: jumlah tautan portofolio yang masih hidup (>0).
-
-Jalankan manual:  python3 scripts/check_profile_readme.py
+Run with ``python3 scripts/check_profile_readme.py``. Set
+``CHECK_EXTERNAL_LINKS=1`` to probe external hyperlinks (used by CI).
 """
 from __future__ import annotations
 
 import os
 import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
-
-BAGIAN_WAJIB = [
+REQUIRED_SECTIONS = [
     "Tentang Saya",
     "Tech Stack",
+    "Proyek Unggulan",
     "Website Live",
+    "Mari Terhubung",
 ]
+class ReadmeParser(HTMLParser):
+    """Collect links, IDs, and the tag counts relevant to this README."""
 
-errors: list[str] = []
-warnings: list[str] = []
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.ids: set[str] = set()
+        self.hrefs: set[str] = set()
+        self.external_link_targets: set[str] = set()
+        self.tag_counts: Counter[str] = Counter()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._handle_tag(tag, attrs, closing=False)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._handle_tag(tag, attrs, closing=False)
+        self._handle_tag(tag, attrs, closing=True)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"p", "details", "summary"}:
+            self.tag_counts[f"{tag}:close"] += 1
+
+    def _handle_tag(
+        self, tag: str, attrs: list[tuple[str, str | None]], *, closing: bool
+    ) -> None:
+        attrs = dict(attrs)
+        if tag in {"p", "details", "summary"}:
+            self.tag_counts[f"{tag}:{'close' if closing else 'open'}"] += 1
+        if not closing:
+            if attrs.get("id"):
+                self.ids.add(attrs["id"] or "")
+            for attr in ("href", "src"):
+                value = attrs.get(attr)
+                if value:
+                    self.hrefs.add(value)
+                    if attr == "href":
+                        self.external_link_targets.add(value)
 
 
-def err(msg: str) -> None:
-    errors.append(msg)
+def _markdown_references(text: str) -> set[str]:
+    """Extract simple inline Markdown links and images."""
+    return {
+        match.group(1)
+        for match in re.finditer(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", text)
+    }
 
 
-def warn(msg: str) -> None:
-    warnings.append(msg)
+def _markdown_link_targets(text: str) -> set[str]:
+    """Extract Markdown hyperlinks, excluding image-only references."""
+    return {
+        match.group(1)
+        for match in re.finditer(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", text)
+    }
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _probe_url(url: str) -> tuple[str, str | None]:
+    """Check a URL with HEAD, retrying with a tiny ranged GET where needed."""
+    headers = {"User-Agent": "ProfileReadmeLinkCheck/1.0"}
+    request = urllib.request.Request(url, headers=headers, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=8):
+            return url, None
+    except urllib.error.HTTPError as exc:
+        if exc.code not in {403, 405, 501}:
+            return url, f"HTTP {exc.code}"
+    except Exception as exc:
+        return url, str(exc)
+
+    request = urllib.request.Request(
+        url, headers={**headers, "Range": "bytes=0-0"}, method="GET"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            response.read(1)
+        return url, None
+    except Exception as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            return url, f"HTTP {exc.code}"
+        return url, str(exc)
+
+
+def analyze(text: str, root: Path = ROOT, check_external: bool = False) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    for section in REQUIRED_SECTIONS:
+        if section.casefold() not in text.casefold():
+            errors.append(f"Bagian wajib hilang: '{section}'")
+
+    parser = ReadmeParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:
+        errors.append(f"HTML di README tidak dapat diparse: {exc}")
+
+    for tag in ("p", "details", "summary"):
+        opened = parser.tag_counts[f"{tag}:open"]
+        closed = parser.tag_counts[f"{tag}:close"]
+        if opened != closed:
+            errors.append(f"Tag <{tag}> tidak seimbang: {opened} buka vs {closed} tutup")
+
+    references = parser.hrefs | _markdown_references(text)
+    root = root.resolve()
+    for ref in sorted(references):
+        parsed = urllib.parse.urlsplit(ref)
+        if parsed.scheme in {"http", "https"}:
+            if not parsed.netloc:
+                errors.append(f"URL eksternal tidak valid: {ref}")
+            continue
+        if parsed.scheme or parsed.netloc or ref.startswith("mailto:"):
+            continue
+
+        if parsed.fragment:
+            fragment = urllib.parse.unquote(parsed.fragment)
+            if not parsed.path and fragment and fragment not in parser.ids:
+                errors.append(f"Anchor lokal tidak ditemukan: #{fragment}")
+        if parsed.path:
+            target = (root / urllib.parse.unquote(parsed.path)).resolve()
+            if not _is_within(target, root):
+                errors.append(f"Referensi lokal keluar dari repo: {ref}")
+            elif not target.exists():
+                errors.append(f"Referensi lokal tidak ditemukan: {ref}")
+
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if re.search(r"\b(TODO|FIXME|XXX)\b", line):
+            warnings.append(f"Baris {line_no}: penanda tertinggal")
+        if line != line.rstrip() and line.strip():
+            warnings.append(f"Baris {line_no}: ada spasi di akhir baris")
+
+    if check_external:
+        link_targets = parser.external_link_targets | _markdown_link_targets(text)
+        urls = sorted(
+            ref for ref in link_targets
+            if urllib.parse.urlsplit(ref).scheme in {"http", "https"}
+        )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_probe_url, url) for url in urls]
+            for future in as_completed(futures):
+                url, problem = future.result()
+                if problem:
+                    message = f"Tautan eksternal perlu dicek: {url} ({problem})"
+                    if problem in {"HTTP 404", "HTTP 410"}:
+                        errors.append(message)
+                    else:
+                        warnings.append(message)
+
+    return errors, warnings
 
 
 def main() -> int:
     if not README.exists():
-        err("README.md tidak ditemukan di root repo.")
-        return report()
+        print("README.md tidak ditemukan di root repo.", file=sys.stderr)
+        return 1
 
-    text = README.read_text(encoding="utf-8")
-    lines = text.splitlines()
-
-    # ---------- 1. bagian wajib ----------
-    for bagian in BAGIAN_WAJIB:
-        if bagian.lower() not in text.lower():
-            err(f"Bagian wajib hilang: '{bagian}'")
-
-    # ---------- 2. aset lokal ----------
-    for target in sorted(set(re.findall(r'(?:src|href)="(\./[^"]+)"', text))):
-        path = ROOT / target.lstrip("./")
-        if not path.exists():
-            err(f"Aset lokal hilang: {target}")
-
-    # ---------- 3. sintaks ----------
-    for i, line in enumerate(lines, 1):
-        if line.count("(") != line.count(")") and "](" in line:
-            warn(f"Baris {i}: tanda kurung link tidak seimbang → {line.strip()[:70]}")
-        if re.search(r"\b(TODO|FIXME|XXX)\b", line):
-            warn(f"Baris {i}: penanda tertinggal → {line.strip()[:70]}")
-        if line != line.rstrip() and line.strip():
-            warn(f"Baris {i}: ada spasi di akhir baris")
-
-    n_p_open = len(re.findall(r"<p[\s>]", text))
-    n_p_close = len(re.findall(r"</p\s*>", text))
-    if n_p_open != n_p_close:
-        err(f"Tag <p> tidak seimbang: {n_p_open} buka vs {n_p_close} tutup")
-
-    for tag in ("details", "summary"):
-        n_open = len(re.findall(rf"<{tag}[\s>]", text))
-        n_close = len(re.findall(rf"</{tag}\s*>", text))
-        if n_open != n_close:
-            err(f"Tag <{tag}> tidak seimbang: {n_open} buka vs {n_close} tutup")
-
-    # ---------- 4. tautan ----------
-    links = re.findall(r"\]\((https?://[^)\s]+)\)", text) + re.findall(
-        r'href="(https?://[^"]+)"', text
+    errors, warnings = analyze(
+        README.read_text(encoding="utf-8"),
+        check_external=os.getenv("CHECK_EXTERNAL_LINKS", "0").lower() in {"1", "true", "yes"},
     )
-    if len(links) < 8:
-        warn(f"Hanya {len(links)} tautan eksternal — pastikan daftar proyek masih lengkap.")
-    for url in links:
-        if " " in url:
-            err(f"Tautan mengandung spasi (rusak): {url}")
-
-    # ---------- 5. gambar dari layanan pihak ketiga ----------
-    eksternal = re.findall(r'src="(https?://[^"]+)"', text)
-    for url in eksternal:
-        if url.startswith("http://"):
-            err(f"Gambar memakai http:// (tidak aman): {url}")
-
-    return report()
-
-
-def report() -> int:
     print("=" * 60)
     print("Pemeriksaan Profile README — @superrrkyy")
     print("=" * 60)
-    for w in warnings:
-        print(f"  [peringatan] {w}")
-    for e in errors:
-        print(f"  [GAGAL]      {e}")
+    for warning in warnings:
+        print(f"  [peringatan] {warning}")
+    for error in errors:
+        print(f"  [GAGAL]      {error}")
     if not errors and not warnings:
         print("  ✅ Semua pemeriksaan lulus tanpa catatan.")
     elif not errors:

@@ -34,7 +34,7 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/superrrkyy/superrrkyy/output/dashboard.svg" width="100%" alt="AXRYZURE Live Dashboard" />
   <br>
-  <sub>🟢 <i>Dashboard live: jam WIB & statistik diperbarui otomatis oleh GitHub Actions</i></sub>
+  <sub>🟢 <i>Dashboard live: jam WIB diperbarui otomatis; statistik diperbarui berkala (bahasa berbobot ukuran kode repo non-fork)</i></sub>
 </p>
 
 <details>

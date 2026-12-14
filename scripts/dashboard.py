@@ -7,12 +7,15 @@ Menghasilkan out/dashboard.svg berisi:
 """
 import json
 import os
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 USER = os.getenv("GH_USER", "superrrkyy")
 TOKEN = os.getenv("GITHUB_TOKEN", "")
 OUT = os.getenv("OUT_DIR", "out")
+STATS_CACHE_TTL = 60 * 60  # Statistik tidak perlu memicu puluhan request tiap 5 menit.
 WIB = timezone(timedelta(hours=7))
 
 HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
@@ -29,33 +32,105 @@ def api(url, data=None):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": USER}
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
-    body = json.dumps(data).encode() if data else None
+    body = json.dumps(data).encode() if data is not None else None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read())
 
 
+def get_all_repos():
+    """Ambil seluruh repo publik, bukan hanya 100 repo pertama."""
+    repos = []
+    page = 1
+    while True:
+        batch = api(
+            f"https://api.github.com/users/{USER}/repos?per_page=100&page={page}"
+        )
+        if not isinstance(batch, list):
+            raise ValueError("Respons daftar repositori bukan sebuah list")
+        repos.extend(batch)
+        if len(batch) < 100:
+            return repos
+        page += 1
+
+
+def get_repo_languages(repo):
+    """Ambil ukuran byte per bahasa; kegagalan satu repo tidak menggagalkan dashboard."""
+    try:
+        return api(repo["languages_url"])
+    except Exception as e:
+        print(f"Gagal mengambil bahasa repo {repo.get('name', '?')}: {e}")
+        return {}
+
+
+def read_stats_cache():
+    path = os.path.join(OUT, "stats-cache.json")
+    try:
+        with open(path, encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+        stats = cache["stats"]
+        required = {"repos", "stars", "followers", "contrib", "live", "langs"}
+        if not isinstance(stats, dict) or not required.issubset(stats):
+            return None, None
+        if not isinstance(stats["langs"], list):
+            return None, None
+        return float(cache["timestamp"]), stats
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+def write_stats_cache(stats, timestamp=None):
+    os.makedirs(OUT, exist_ok=True)
+    path = os.path.join(OUT, "stats-cache.json")
+    with open(path, "w", encoding="utf-8") as cache_file:
+        json.dump({"timestamp": timestamp or time.time(), "stats": stats}, cache_file)
+
+
 def get_stats():
+    now = time.time()
+    cached_at, cached_stats = read_stats_cache()
+    if cached_at is not None and 0 <= now - cached_at < STATS_CACHE_TTL:
+        return cached_stats
+
+    stale_stats = cached_stats
     s = {"repos": 0, "stars": 0, "followers": 0, "contrib": None, "live": 0, "langs": []}
+    basic_stats_succeeded = False
     try:
         user = api(f"https://api.github.com/users/{USER}")
-        repos = api(f"https://api.github.com/users/{USER}/repos?per_page=100")
-        own = [r for r in repos if not r["fork"]]
+        repos = get_all_repos()
+        own = [r for r in repos if not r.get("fork", False)]
         s["repos"] = user.get("public_repos", len(repos))
         s["followers"] = user.get("followers", 0)
-        s["stars"] = sum(r["stargazers_count"] for r in own)
+        s["stars"] = sum(r.get("stargazers_count", 0) for r in own)
         s["live"] = sum(1 for r in own if r.get("has_pages"))
+        basic_stats_succeeded = True
+
+        # Distribusi berbobot byte kode dari seluruh repo non-fork. Batasi
+        # konkurensi; hasilnya di-cache agar tak menghabiskan kuota tiap 5 menit.
         totals = {}
-        for r in own:
-            try:
-                for lang, n in api(r["languages_url"]).items():
-                    totals[lang] = totals.get(lang, 0) + n
-            except Exception:
-                pass
-        total = sum(totals.values()) or 1
-        s["langs"] = [(k, v / total) for k, v in sorted(totals.items(), key=lambda x: -x[1])][:5]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(get_repo_languages, repo) for repo in own]
+            for future in as_completed(futures):
+                for lang, size in future.result().items():
+                    totals[lang] = totals.get(lang, 0) + size
+        total = sum(totals.values())
+        if total:
+            s["langs"] = [
+                (lang, size / total)
+                for lang, size in sorted(totals.items(), key=lambda item: -item[1])[:5]
+            ]
+        elif stale_stats is not None:
+            # Hindari menimpa hasil bahasa lama dengan data kosong saat API gagal.
+            s["langs"] = stale_stats.get("langs", [])
     except Exception as e:
         print("Gagal ambil statistik:", e)
+
+    if not basic_stats_succeeded and stale_stats is not None:
+        print("Memakai cache statistik lama karena GitHub API tidak tersedia.")
+        return stale_stats
+
     try:
         q = {"query": "query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{totalContributions}}}}",
              "variables": {"u": USER}}
@@ -63,6 +138,11 @@ def get_stats():
         s["contrib"] = d["data"]["user"]["contributionsCollection"]["contributionCalendar"]["totalContributions"]
     except Exception as e:
         print("Gagal ambil kontribusi:", e)
+        if stale_stats is not None:
+            s["contrib"] = stale_stats.get("contrib")
+
+    if basic_stats_succeeded:
+        write_stats_cache(s, now)
     return s
 
 
