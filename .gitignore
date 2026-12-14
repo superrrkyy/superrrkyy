@@ -32,8 +32,11 @@ pnpm-debug.log*
 Thumbs.db
 *.swp
 
-# cache & coverage
+# cache & generated output
 .cache/
 coverage/
 .vite/
+out/
+__pycache__/
+*.py[cod]
 *.tsbuildinfo

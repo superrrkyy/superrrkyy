@@ -20,11 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Ambil file lama (animasi ular) supaya tidak hilang
+      # Ambil output/cache sebelumnya agar statistik tidak memanggil API tiap 5 menit.
       - name: Ambil output sebelumnya
         run: |
           mkdir -p out
-          for f in snake-dark.svg snake.svg; do
+          for f in snake-dark.svg snake.svg stats-cache.json; do
             curl -sfL "https://raw.githubusercontent.com/${{ github.repository }}/output/$f" -o "out/$f" || rm -f "out/$f"
           done
 
