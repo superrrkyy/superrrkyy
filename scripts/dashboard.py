@@ -10,13 +10,14 @@ import os
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 USER = os.getenv("GH_USER", "superrrkyy")
 TOKEN = os.getenv("GITHUB_TOKEN", "")
 OUT = os.getenv("OUT_DIR", "out")
 STATS_CACHE_TTL = 60 * 60  # Statistik tidak perlu memicu puluhan request tiap 5 menit.
-WIB = timezone(timedelta(hours=7))
+WIB = ZoneInfo("Asia/Jakarta")
 
 HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",

@@ -58,6 +58,9 @@ class ReadmeChecksTest(unittest.TestCase):
 
 
 class DashboardTest(unittest.TestCase):
+    def test_dashboard_uses_named_jakarta_timezone(self):
+        self.assertEqual(dashboard.WIB.key, "Asia/Jakarta")
+
     @patch("scripts.dashboard.urllib.request.urlopen")
     def test_graphql_json_request_has_content_type(self, urlopen):
         urlopen.return_value.__enter__.return_value.read.return_value = b'{"data":{}}'
